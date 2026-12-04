@@ -21,12 +21,17 @@ import android.os.PowerManager;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -36,30 +41,37 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Servicio en primer plano: sigue leyendo el GPS y enviando coordenadas
- * aunque la pantalla esté apagada o la app cerrada.
+ * Servicio en primer plano: lee el GPS y envía coordenadas aunque la pantalla
+ * esté apagada o la app cerrada. Los puntos sin enviar se guardan en un archivo,
+ * así no se pierden si el celular se queda sin señal y luego se apaga.
  */
 public class TrackingService extends Service implements LocationListener {
 
     private static final String CHANNEL = "rastreo";
     private static final int NOTIF_ID = 1;
-    private static final int MAX_PENDING = 5000;
+    private static final int MAX_PENDING = 20000;
+    private static final int BATCH = 200;
+    private static final String PUSH_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
 
     private LocationManager lm;
     private Location last;
     private long lastGpsFix = 0;
     private long lastSent = 0;
     private long intervalMs = 30000;
-    private String db, key;
+    private String db, key, deviceId, deviceName;
     private boolean started = false;
     private int sentCount = 0;
 
+    private final SecureRandom rnd = new SecureRandom();
     private final ExecutorService net = Executors.newSingleThreadExecutor();
-    private final List<JSONObject> pending = new ArrayList<>(); // solo se usa en el hilo "net"
+    // Solo se usan desde el hilo "net"
+    private final List<String[]> pending = new ArrayList<>(); // {id, json}
+    private File pendingFile;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
 
-    // Envía periódicamente aunque el celular no se mueva
+    // Envía periódicamente aunque el celular no se mueva, y reintenta lo pendiente
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (last != null && System.currentTimeMillis() - lastSent >= intervalMs) send(last);
@@ -75,6 +87,8 @@ public class TrackingService extends Service implements LocationListener {
 
         db = p.getString("db", "");
         key = p.getString("key", "");
+        deviceName = p.getString("name", Build.MODEL);
+        deviceId = p.getString("deviceId", MainActivity.slug(deviceName));
         intervalMs = p.getInt("interval", 30) * 1000L;
         if (db.isEmpty() || key.isEmpty()) { stopSelf(); return START_NOT_STICKY; }
 
@@ -87,7 +101,7 @@ public class TrackingService extends Service implements LocationListener {
                 startForeground(NOTIF_ID, n);
             }
         } catch (Exception e) {
-            saveStatus("No se pudo iniciar el servicio: " + e.getMessage());
+            saveStatus("No se pudo iniciar el servicio. Abre la app y pulsa Iniciar.");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -95,8 +109,11 @@ public class TrackingService extends Service implements LocationListener {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rastreador:gps");
-            wakeLock.acquire(24 * 60 * 60 * 1000L);
+            wakeLock.acquire(48 * 60 * 60 * 1000L);
         }
+
+        pendingFile = new File(getFilesDir(), "pendientes.txt");
+        net.execute(this::loadPending);
 
         lm = (LocationManager) getSystemService(LOCATION_SERVICE);
         try {
@@ -121,7 +138,7 @@ public class TrackingService extends Service implements LocationListener {
         if (LocationManager.GPS_PROVIDER.equals(l.getProvider())) {
             lastGpsFix = now;
         } else if (now - lastGpsFix < 60000) {
-            return; // hay GPS reciente, se ignora la ubicación aproximada por red
+            return; // hay GPS reciente: se ignora la ubicación aproximada por red
         }
         last = l;
         if (now - lastSent >= intervalMs) send(l);
@@ -137,49 +154,114 @@ public class TrackingService extends Service implements LocationListener {
             if (l.hasSpeed()) point.put("spd", l.getSpeed());
             point.put("t", lastSent);
             point.put("src", l.getProvider());
+            point.put("int", intervalMs / 1000);
+            point.put("name", deviceName);
             BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
             if (bm != null) point.put("bat", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY));
         } catch (Exception ignored) { }
 
+        final String id = pushId(lastSent);
         net.execute(() -> {
-            pending.add(point);
-            while (pending.size() > MAX_PENDING) pending.remove(0);
+            String[] item = {id, point.toString()};
+            pending.add(item);
+            appendPending(item);
+            if (pending.size() > MAX_PENDING) {
+                while (pending.size() > MAX_PENDING) pending.remove(0);
+                rewritePending();
+            }
             flush(point);
         });
     }
 
-    /** Envía en orden todo lo que esté pendiente; si falla, lo guarda para el siguiente intento. */
+    /** Envía lo pendiente en lotes, del más antiguo al más nuevo. */
     private void flush(JSONObject newest) {
         String base;
         try {
-            base = db + "/track/" + URLEncoder.encode(key, "UTF-8");
+            base = db + "/track/" + URLEncoder.encode(key, "UTF-8") + "/devices/" + URLEncoder.encode(deviceId, "UTF-8");
         } catch (Exception e) { return; }
 
+        boolean removed = false;
         while (!pending.isEmpty()) {
-            JSONObject p = pending.get(0);
-            if (!http("POST", base + "/history.json", p.toString())) break;
-            pending.remove(0);
-            sentCount++;
+            int n = Math.min(BATCH, pending.size());
+            JSONObject batch = new JSONObject();
+            try {
+                for (int i = 0; i < n; i++) batch.put(pending.get(i)[0], new JSONObject(pending.get(i)[1]));
+            } catch (Exception e) { pending.subList(0, n).clear(); removed = true; continue; }
+            if (!http("PATCH", base + "/history.json", batch.toString())) break;
+            pending.subList(0, n).clear();
+            sentCount += n;
+            removed = true;
         }
+        if (removed) rewritePending();
+
         boolean ok = pending.isEmpty() && http("PUT", base + "/last.json", newest.toString());
 
         String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
-        String msg = (ok ? "Último envío: " + time : "Sin internet, reintentando (" + time + ")")
+        saveStatus((ok ? "Último envío: " + time : "Sin internet, guardando y reintentando (" + time + ")")
+                + "\nDispositivo: " + deviceName
                 + "\nEnviados: " + sentCount + " · Pendientes: " + pending.size()
-                + "\nPrecisión: ±" + newest.optInt("acc") + " m · Batería: " + newest.optInt("bat", -1) + "%";
-        saveStatus(msg);
+                + "\nPrecisión: ±" + newest.optInt("acc") + " m · Batería: " + newest.optInt("bat", -1) + "%");
+        final int pend = pending.size();
         handler.post(() -> updateNotification(ok
                 ? "Enviado " + time + " · ±" + newest.optInt("acc") + " m"
-                : "Sin internet · " + pending.size() + " pendientes"));
+                : "Sin internet · " + pend + " ubicaciones guardadas"));
     }
+
+    // ---------- Pendientes en disco ----------
+
+    private void loadPending() {
+        pending.clear();
+        if (!pendingFile.exists()) return;
+        try (BufferedReader r = new BufferedReader(new FileReader(pendingFile))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                int tab = line.indexOf('\t');
+                if (tab > 0) pending.add(new String[]{line.substring(0, tab), line.substring(tab + 1)});
+            }
+        } catch (Exception ignored) { }
+        saveStatus("Recuperadas " + pending.size() + " ubicaciones guardadas sin enviar");
+    }
+
+    private void appendPending(String[] item) {
+        try (FileOutputStream os = new FileOutputStream(pendingFile, true)) {
+            os.write((item[0] + "\t" + item[1] + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) { }
+    }
+
+    private void rewritePending() {
+        if (pending.isEmpty()) { pendingFile.delete(); return; }
+        File tmp = new File(getFilesDir(), "pendientes.tmp");
+        try (FileOutputStream os = new FileOutputStream(tmp)) {
+            StringBuilder sb = new StringBuilder();
+            for (String[] it : pending) sb.append(it[0]).append('\t').append(it[1]).append('\n');
+            os.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) { return; }
+        tmp.renameTo(pendingFile);
+    }
+
+    /** Clave ordenada por tiempo (mismo formato que Firebase), así el historial queda en orden. */
+    private String pushId(long t) {
+        char[] c = new char[20];
+        for (int i = 7; i >= 0; i--) { c[i] = PUSH_CHARS.charAt((int) (t % 64)); t /= 64; }
+        for (int i = 8; i < 20; i++) c[i] = PUSH_CHARS.charAt(rnd.nextInt(64));
+        return new String(c);
+    }
+
+    // ---------- Red ----------
 
     private boolean http(String method, String url, String body) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
-            c.setRequestMethod(method);
+            if ("PATCH".equals(method)) {
+                // HttpURLConnection no admite PATCH: Firebase acepta este encabezado
+                c.setRequestMethod("POST");
+                c.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+            } else {
+                c.setRequestMethod(method);
+            }
             c.setConnectTimeout(15000);
-            c.setReadTimeout(15000);
+            c.setReadTimeout(20000);
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json");
             try (OutputStream os = c.getOutputStream()) {
@@ -196,6 +278,8 @@ public class TrackingService extends Service implements LocationListener {
         }
     }
 
+    // ---------- Notificación y estado ----------
+
     private void saveStatus(String s) {
         getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit().putString("status", s).apply();
     }
@@ -211,7 +295,7 @@ public class TrackingService extends Service implements LocationListener {
                 new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-                .setContentTitle("Rastreando trasteo")
+                .setContentTitle("Rastreando: " + (deviceName == null ? "" : deviceName))
                 .setContentText(text)
                 .setOngoing(true)
                 .setContentIntent(open)
@@ -231,7 +315,7 @@ public class TrackingService extends Service implements LocationListener {
             try { lm.removeUpdates(this); } catch (Exception ignored) { }
         }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        net.shutdown();
+        net.shutdown(); // los pendientes quedan guardados en disco
         saveStatus("Detenido");
         super.onDestroy();
     }

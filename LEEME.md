@@ -1,8 +1,15 @@
-# Rastreador Trasteo (Android)
+# Rastreador Trasteo (Android) — versión 2
 
 App que envía la ubicación GPS del celular a Firebase **en segundo plano**:
-funciona con la pantalla apagada y la app cerrada. Si se pierde la señal,
-guarda las ubicaciones y las envía cuando vuelve internet.
+funciona con la pantalla apagada y la app cerrada.
+
+Novedades de la versión 2:
+- Sin señal, las ubicaciones se guardan en un archivo del celular y se envían
+  al volver internet, **aunque el celular se apague o se reinicie**.
+- Si el celular se reinicia, **el rastreo arranca solo** (requiere el permiso
+  de ubicación "Permitir todo el tiempo").
+- Cada celular tiene un **nombre**: puedes rastrear varios a la vez
+  (ej. "Camión 1" y "Camión 2") con la misma URL y clave.
 
 Usa la misma base de datos y clave que la app web (`index.html`), que sirve como mapa.
 

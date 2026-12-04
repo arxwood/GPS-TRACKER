@@ -22,15 +22,18 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.security.SecureRandom;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
 
     static final String PREFS = "config";
     private static final int REQ_PERMS = 10;
+    private static final int REQ_BG = 11;
 
-    private EditText urlInput, keyInput, intervalInput;
+    private EditText urlInput, keyInput, nameInput, intervalInput;
     private TextView status;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -57,7 +60,7 @@ public class MainActivity extends Activity {
         urlInput.setText(p.getString("db", ""));
         root.addView(urlInput);
 
-        root.addView(label("Clave secreta (la misma que en la app web)"));
+        root.addView(label("Clave secreta (la misma en todos tus dispositivos)"));
         keyInput = new EditText(this);
         keyInput.setText(p.getString("key", ""));
         root.addView(keyInput);
@@ -66,6 +69,12 @@ public class MainActivity extends Activity {
         gen.setText("Generar clave nueva");
         gen.setOnClickListener(v -> keyInput.setText(randomKey()));
         root.addView(gen);
+
+        root.addView(label("Nombre de este dispositivo (distinto en cada celular)"));
+        nameInput = new EditText(this);
+        nameInput.setHint("Ej: Camión 1");
+        nameInput.setText(p.getString("name", Build.MODEL));
+        root.addView(nameInput);
 
         root.addView(label("Enviar ubicación cada (segundos)"));
         intervalInput = new EditText(this);
@@ -90,9 +99,11 @@ public class MainActivity extends Activity {
 
         TextView hint = new TextView(this);
         hint.setPadding(0, dp(16), 0, 0);
-        hint.setText("El rastreo sigue funcionando con la pantalla apagada y la app cerrada. "
-                + "Verás una notificación fija mientras esté activo. Si no hay señal, "
-                + "las ubicaciones se guardan y se envían cuando vuelva internet.");
+        hint.setText("• Funciona con la pantalla apagada y la app cerrada (verás una notificación fija).\n"
+                + "• Sin señal, las ubicaciones se guardan en el celular y se envían al volver internet, "
+                + "aunque el celular se apague o reinicie.\n"
+                + "• Si el celular se reinicia, el rastreo vuelve a arrancar solo. Para eso, en el permiso "
+                + "de ubicación elige \"Permitir todo el tiempo\".");
         root.addView(hint);
 
         ScrollView scroll = new ScrollView(this);
@@ -106,6 +117,8 @@ public class MainActivity extends Activity {
     private void onStartClicked() {
         String db = urlInput.getText().toString().trim().replaceAll("/+$", "");
         String key = keyInput.getText().toString().trim();
+        String name = nameInput.getText().toString().trim();
+        if (name.isEmpty()) name = Build.MODEL;
         int interval;
         try { interval = Integer.parseInt(intervalInput.getText().toString().trim()); }
         catch (NumberFormatException e) { interval = 30; }
@@ -115,7 +128,9 @@ public class MainActivity extends Activity {
         if (key.length() < 16) { toast("La clave debe tener al menos 16 caracteres"); return; }
 
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString("db", db).putString("key", key).putInt("interval", interval).apply();
+                .putString("db", db).putString("key", key)
+                .putString("name", name).putString("deviceId", slug(name))
+                .putInt("interval", interval).apply();
 
         List<String> needed = new ArrayList<>();
         needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
@@ -126,16 +141,30 @@ public class MainActivity extends Activity {
         for (String perm : needed) {
             if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) missing.add(perm);
         }
-        if (missing.isEmpty()) startTracking();
+        if (missing.isEmpty()) askBackgroundThenStart();
         else requestPermissions(missing.toArray(new String[0]), REQ_PERMS);
+    }
+
+    /** "Permitir todo el tiempo" hace falta para que el rastreo arranque solo tras un reinicio. */
+    private void askBackgroundThenStart() {
+        if (Build.VERSION.SDK_INT >= 29
+                && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED
+                && !getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("bgAsked", false)) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("bgAsked", true).apply();
+            toast("Elige \"Permitir todo el tiempo\" para que el rastreo se reinicie solo");
+            requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG);
+            return;
+        }
+        startTracking();
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQ_BG) { startTracking(); return; }
         if (requestCode != REQ_PERMS) return;
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            startTracking();
+            askBackgroundThenStart();
         } else {
             toast("Sin permiso de ubicación precisa no se puede rastrear");
         }
@@ -145,12 +174,13 @@ public class MainActivity extends Activity {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
             try {
-                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(i);
+                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName())));
             } catch (Exception ignored) { }
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("running", true).apply();
+        // Si ya corría, se detiene y vuelve a iniciar para tomar la configuración nueva
+        stopService(new Intent(this, TrackingService.class));
         startForegroundService(new Intent(this, TrackingService.class));
         toast("Rastreo iniciado");
     }
@@ -164,7 +194,20 @@ public class MainActivity extends Activity {
     private void refreshStatus() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         boolean running = p.getBoolean("running", false);
-        status.setText((running ? "🟢 ACTIVO\n" : "⚪ Detenido\n") + p.getString("status", ""));
+        String bg = "";
+        if (Build.VERSION.SDK_INT >= 29
+                && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            bg = "\n⚠️ Ubicación no está en \"Permitir todo el tiempo\": si el celular se reinicia, "
+                    + "tendrás que abrir la app y pulsar Iniciar.";
+        }
+        status.setText((running ? "🟢 ACTIVO\n" : "⚪ Detenido\n") + p.getString("status", "") + bg);
+    }
+
+    static String slug(String s) {
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}", "")
+                .toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_-]+", "-").replaceAll("^-+|-+$", "");
+        if (n.length() > 40) n = n.substring(0, 40);
+        return n.isEmpty() ? "dispositivo" : n;
     }
 
     private TextView label(String text) {
