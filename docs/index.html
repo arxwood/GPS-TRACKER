@@ -438,7 +438,7 @@ function accLimit(pts) {
   const m = median(accs) ?? 10;
   return m > 50 ? Math.max(200, m * 2) : 75;
 }
-const usable = pts => { const lim = accLimit(pts); return pts.filter(p => p.acc == null || p.acc <= lim); };
+const usable = pts => dropSpikes(pts.filter(p => p.acc == null || p.acc <= accLimit(pts)));
 function cleanPoints(pts) {
   const out = [], lim = accLimit(pts);
   for (const p of pts) {
@@ -450,6 +450,21 @@ function cleanPoints(pts) {
       if (d < 15 && p.t - prev.t < 600000) continue;   // quieto: no repetir el mismo punto
     }
     out.push(p);
+  }
+  return dropSpikes(out);
+}
+// Quita lecturas erróneas de ida y vuelta: el celular salta a un punto lejano y regresa al mismo lugar.
+// Si el punto B está lejos de A y de C, pero A y C están cerca, B es ruido (no movimiento real).
+function dropSpikes(pts) {
+  let out = pts.slice();
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    for (let i = 1; i < out.length - 1; i++) {
+      const a = out[i - 1], b = out[i], c = out[i + 1];
+      const R = Math.max(30, 1.5 * (b.acc || 20));
+      if (haversine(a, b) > R && haversine(b, c) > R && haversine(a, c) < R * 0.5) { out.splice(i, 1); i--; changed = true; }
+    }
+    if (!changed) break;
   }
   return out;
 }
