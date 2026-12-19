@@ -220,7 +220,8 @@ public class TrackingService extends Service {
                 + "\nEnviados: " + sentCount + " · Pendientes: " + pending.size()
                 + "\nPrecisión: ±" + point.optInt("acc") + " m · Batería: " + point.optInt("bat", -1) + "%");
         final int pend = pending.size();
-        handler.post(() -> updateNotification(ok
+        final boolean done = ok;   // copia final: ok se reasigna arriba
+        handler.post(() -> updateNotification(done
                 ? "Enviado " + time + " · ±" + point.optInt("acc") + " m"
                 : "Sin internet · " + pend + " ubicaciones guardadas"));
     }
