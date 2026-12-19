@@ -66,7 +66,7 @@ public class TrackingService extends Service {
     private static final float MAX_ACC_FALLBACK_M = 150f;
     private static final long STALE_LIVE_MS = 60000;
     // Si no llega ninguna ubicación en este tiempo, se vuelven a pedir las actualizaciones
-    private static final long WATCHDOG_MS = 90000;
+    private static final long WATCHDOG_MS = 60000;
 
     private FusedLocationProviderClient fused;
     private LocationCallback callback;
@@ -195,6 +195,7 @@ public class TrackingService extends Service {
         long secs = (System.currentTimeMillis() - lastFixMs) / 1000;
         saveStatus(motivo + "\nDispositivo: " + deviceName
                 + "\nÚltima ubicación recibida hace " + secs + " s · Enviados: " + sentCount);
+        updateNotification("Sin ubicación nueva hace " + secs + " s");
     }
 
     /**
