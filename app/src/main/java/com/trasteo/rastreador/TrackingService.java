@@ -62,14 +62,23 @@ public class TrackingService extends Service {
     private static final float MAX_ACC_HISTORY_M = 50f;
     // Cada cuánto se reintenta enviar lo que quedó pendiente (sin señal)
     private static final long RETRY_MS = 10000;
+    // Si en este tiempo no hay una posición precisa, se acepta una de hasta MAX_ACC_FALLBACK_M
+    private static final float MAX_ACC_FALLBACK_M = 150f;
+    private static final long STALE_LIVE_MS = 60000;
+    // Si no llega ninguna ubicación en este tiempo, se vuelven a pedir las actualizaciones
+    private static final long WATCHDOG_MS = 90000;
 
     private FusedLocationProviderClient fused;
     private LocationCallback callback;
+    private LocationRequest req;
     private long intervalMs = 10000;
     private String db, key, deviceId, deviceName;
     private boolean started = false;
     private int sentCount = 0;
     private JSONObject lastPoint;   // último punto creado (solo hilo principal)
+    private long lastFixMs = 0;     // última ubicación recibida de cualquier precisión (hilo principal)
+    private long lastLiveMs = 0;    // última vez que se actualizó la posición actual (hilo principal)
+    private long lastRestartMs = 0; // última vez que el vigilante reinició las actualizaciones
 
     private final SecureRandom rnd = new SecureRandom();
     private final ExecutorService net = Executors.newSingleThreadExecutor();
@@ -85,6 +94,19 @@ public class TrackingService extends Service {
         @Override public void run() {
             final JSONObject p = lastPoint;
             if (p != null) net.execute(() -> { if (!pending.isEmpty()) flush(p, false); });
+            long now = System.currentTimeMillis();
+            if (now - lastFixMs > WATCHDOG_MS && req != null && now - lastRestartMs > WATCHDOG_MS) {
+                // El proveedor dejó de entregar ubicaciones: se vuelven a pedir
+                lastRestartMs = now;
+                try {
+                    fused.removeLocationUpdates(callback);
+                    fused.requestLocationUpdates(req, callback, Looper.getMainLooper());
+                } catch (Exception ignored) { }
+            }
+            if (now - lastFixMs > 20000) {
+                showWaiting("Sin ubicación nueva desde hace " + (now - lastFixMs) / 1000 + " s. "
+                        + "Revisa que el GPS esté activo.");
+            }
             handler.postDelayed(this, RETRY_MS);
         }
     };
@@ -131,7 +153,7 @@ public class TrackingService extends Service {
                 for (Location l : result.getLocations()) handleFix(l);
             }
         };
-        LocationRequest req = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+        req = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
                 .setMinUpdateIntervalMillis(Math.min(5000L, intervalMs))
                 .setWaitForAccurateLocation(false)
                 .build();
@@ -142,17 +164,37 @@ public class TrackingService extends Service {
             saveStatus("Falta permiso de ubicación. Abre la app y pulsa Iniciar.");
         }
 
+        lastFixMs = System.currentTimeMillis();
         handler.postDelayed(tick, RETRY_MS);
         started = true;
         saveStatus("Esperando señal GPS…");
         return START_STICKY;
     }
 
-    /** Filtra por precisión: la posición actual solo se actualiza con fijaciones precisas. */
+    /**
+     * Filtra por precisión: la posición actual se actualiza con fijaciones precisas, o con una
+     * menos precisa si hace rato que no hay ninguna. Nada se descarta sin avisar en el estado.
+     */
     private void handleFix(Location l) {
+        long now = System.currentTimeMillis();
+        lastFixMs = now;
         float acc = l.hasAccuracy() ? l.getAccuracy() : Float.MAX_VALUE;
-        if (acc > MAX_ACC_HISTORY_M) return;          // demasiado imprecisa: no se guarda
-        send(l, acc <= MAX_ACC_LIVE_M);
+        if (acc <= MAX_ACC_LIVE_M) {
+            send(l, true);
+        } else if (acc <= MAX_ACC_FALLBACK_M && now - lastLiveMs > STALE_LIVE_MS) {
+            send(l, true);
+        } else if (acc <= MAX_ACC_HISTORY_M) {
+            send(l, false);
+        } else {
+            showWaiting("Señal GPS débil (±" + Math.round(acc) + " m). Esperando una posición más precisa.");
+        }
+    }
+
+    /** Muestra en la app el motivo de la espera, sin tocar lo que ya se envió. */
+    private void showWaiting(String motivo) {
+        long secs = (System.currentTimeMillis() - lastFixMs) / 1000;
+        saveStatus(motivo + "\nDispositivo: " + deviceName
+                + "\nÚltima ubicación recibida hace " + secs + " s · Enviados: " + sentCount);
     }
 
     /**
@@ -175,6 +217,7 @@ public class TrackingService extends Service {
             if (bm != null) point.put("bat", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY));
         } catch (Exception ignored) { }
         lastPoint = point;
+        if (live) lastLiveMs = now;
 
         final String id = pushId(now);
         final boolean updateLast = live;
