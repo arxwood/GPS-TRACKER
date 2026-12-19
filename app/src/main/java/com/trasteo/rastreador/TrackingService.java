@@ -58,7 +58,7 @@ public class TrackingService extends Service {
     private static final String PUSH_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
 
     // Precisión mínima para mostrar la posición actual; por encima de MAX_ACC_HISTORY_M se descarta.
-    private static final float MAX_ACC_LIVE_M = 25f;
+    private static final float MAX_ACC_LIVE_M = 50f;
     private static final float MAX_ACC_HISTORY_M = 50f;
     // Cada cuánto se reintenta enviar lo que quedó pendiente (sin señal)
     private static final long RETRY_MS = 10000;
