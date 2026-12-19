@@ -9,15 +9,19 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
-import android.location.LocationListener;
-import android.location.LocationManager;
 import android.os.BatteryManager;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
 
 import org.json.JSONObject;
 
@@ -41,11 +45,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Servicio en primer plano: lee el GPS y envía coordenadas aunque la pantalla
- * esté apagada o la app cerrada. Los puntos sin enviar se guardan en un archivo,
- * así no se pierden si el celular se queda sin señal y luego se apaga.
+ * Servicio en primer plano: pide la ubicación al proveedor Fused (GPS + red) cada pocos
+ * segundos y la envía aunque la pantalla esté apagada o la app cerrada. Los puntos sin
+ * enviar se guardan en un archivo, así no se pierden si el celular se queda sin señal.
  */
-public class TrackingService extends Service implements LocationListener {
+public class TrackingService extends Service {
 
     private static final String CHANNEL = "rastreo";
     private static final int NOTIF_ID = 1;
@@ -53,16 +57,19 @@ public class TrackingService extends Service implements LocationListener {
     private static final int BATCH = 200;
     private static final String PUSH_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
 
-    private LocationManager lm;
-    private Location last;
-    private long lastGpsFix = 0;
-    private long lastSent = 0;
-    private long lastFixAt = 0;      // cuándo llegó la última ubicación nueva
-    private long lastSentFixAt = 0;  // la ubicación nueva que ya se envió
-    private long intervalMs = 30000;
+    // Precisión mínima para mostrar la posición actual; por encima de MAX_ACC_HISTORY_M se descarta.
+    private static final float MAX_ACC_LIVE_M = 25f;
+    private static final float MAX_ACC_HISTORY_M = 50f;
+    // Cada cuánto se reintenta enviar lo que quedó pendiente (sin señal)
+    private static final long RETRY_MS = 10000;
+
+    private FusedLocationProviderClient fused;
+    private LocationCallback callback;
+    private long intervalMs = 10000;
     private String db, key, deviceId, deviceName;
     private boolean started = false;
     private int sentCount = 0;
+    private JSONObject lastPoint;   // último punto creado (solo hilo principal)
 
     private final SecureRandom rnd = new SecureRandom();
     private final ExecutorService net = Executors.newSingleThreadExecutor();
@@ -73,13 +80,12 @@ public class TrackingService extends Service implements LocationListener {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
 
-    // Reintenta lo pendiente y envía una ubicación nueva que quedó sin enviar.
-    // NO reenvía una ubicación vieja: si el GPS no da datos, la web debe mostrar "sin señal".
+    // Reintenta enviar lo pendiente. No reenvía ninguna ubicación vieja como si fuera nueva.
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (last != null && lastFixAt > lastSentFixAt
-                    && System.currentTimeMillis() - lastSent >= intervalMs) send(last);
-            handler.postDelayed(this, 5000);
+            final JSONObject p = lastPoint;
+            if (p != null) net.execute(() -> { if (!pending.isEmpty()) flush(p, false); });
+            handler.postDelayed(this, RETRY_MS);
         }
     };
 
@@ -93,7 +99,7 @@ public class TrackingService extends Service implements LocationListener {
         key = p.getString("key", "");
         deviceName = p.getString("name", Build.MODEL);
         deviceId = p.getString("deviceId", MainActivity.slug(deviceName));
-        intervalMs = p.getInt("interval", 30) * 1000L;
+        intervalMs = p.getInt("interval", 10) * 1000L;
         if (db.isEmpty() || key.isEmpty()) { stopSelf(); return START_NOT_STICKY; }
 
         createChannel();
@@ -119,55 +125,59 @@ public class TrackingService extends Service implements LocationListener {
         pendingFile = new File(getFilesDir(), "pendientes.txt");
         net.execute(this::loadPending);
 
-        lm = (LocationManager) getSystemService(LOCATION_SERVICE);
-        try {
-            long minTime = Math.min(intervalMs, 10000);
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, minTime, 0, this, Looper.getMainLooper());
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, minTime, 0, this, Looper.getMainLooper());
+        callback = new LocationCallback() {
+            @Override public void onLocationResult(LocationResult result) {
+                if (result == null) return;
+                for (Location l : result.getLocations()) handleFix(l);
             }
-        } catch (SecurityException | IllegalArgumentException e) {
-            saveStatus("Falta permiso de ubicación o el GPS está apagado");
+        };
+        LocationRequest req = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis(Math.min(5000L, intervalMs))
+                .setWaitForAccurateLocation(false)
+                .build();
+        fused = LocationServices.getFusedLocationProviderClient(this);
+        try {
+            fused.requestLocationUpdates(req, callback, Looper.getMainLooper());
+        } catch (SecurityException e) {
+            saveStatus("Falta permiso de ubicación. Abre la app y pulsa Iniciar.");
         }
 
-        handler.postDelayed(tick, 5000);
+        handler.postDelayed(tick, RETRY_MS);
         started = true;
         saveStatus("Esperando señal GPS…");
         return START_STICKY;
     }
 
-    @Override
-    public void onLocationChanged(Location l) {
-        long now = System.currentTimeMillis();
-        if (LocationManager.GPS_PROVIDER.equals(l.getProvider())) {
-            lastGpsFix = now;
-        } else if (now - lastGpsFix < 60000) {
-            return; // hay GPS reciente: se ignora la ubicación aproximada por red
-        }
-        last = l;
-        lastFixAt = now;
-        if (now - lastSent >= intervalMs) send(l);
+    /** Filtra por precisión: la posición actual solo se actualiza con fijaciones precisas. */
+    private void handleFix(Location l) {
+        float acc = l.hasAccuracy() ? l.getAccuracy() : Float.MAX_VALUE;
+        if (acc > MAX_ACC_HISTORY_M) return;          // demasiado imprecisa: no se guarda
+        send(l, acc <= MAX_ACC_LIVE_M);
     }
 
-    private void send(Location l) {
-        lastSent = System.currentTimeMillis();
-        lastSentFixAt = lastFixAt;
+    /**
+     * @param live true: también actualiza la posición actual (last). false: solo historial.
+     */
+    private void send(Location l, boolean live) {
+        long now = System.currentTimeMillis();
         final JSONObject point = new JSONObject();
         try {
             point.put("lat", l.getLatitude());
             point.put("lng", l.getLongitude());
             point.put("acc", Math.round(l.getAccuracy()));
             if (l.hasSpeed()) point.put("spd", l.getSpeed());
-            // Hora de la medición (no la del envío), así una ubicación guardada sin señal conserva su hora real
-            point.put("t", l.getTime() > 0 ? l.getTime() : lastSent);
+            // Hora de la medición (no la del envío): una ubicación guardada sin señal conserva su hora real
+            point.put("t", l.getTime() > 0 ? l.getTime() : now);
             point.put("src", l.getProvider());
             point.put("int", intervalMs / 1000);
             point.put("name", deviceName);
             BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
             if (bm != null) point.put("bat", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY));
         } catch (Exception ignored) { }
+        lastPoint = point;
 
-        final String id = pushId(lastSent);
+        final String id = pushId(now);
+        final boolean updateLast = live;
         net.execute(() -> {
             String[] item = {id, point.toString()};
             pending.add(item);
@@ -176,12 +186,12 @@ public class TrackingService extends Service implements LocationListener {
                 while (pending.size() > MAX_PENDING) pending.remove(0);
                 rewritePending();
             }
-            flush(point);
+            flush(point, updateLast);
         });
     }
 
     /** Envía lo pendiente en lotes, del más antiguo al más nuevo. */
-    private void flush(JSONObject newest) {
+    private void flush(JSONObject point, boolean updateLast) {
         String base;
         try {
             base = db + "/track/" + URLEncoder.encode(key, "UTF-8") + "/devices/" + URLEncoder.encode(deviceId, "UTF-8");
@@ -201,16 +211,17 @@ public class TrackingService extends Service implements LocationListener {
         }
         if (removed) rewritePending();
 
-        boolean ok = pending.isEmpty() && http("PUT", base + "/last.json", newest.toString());
+        boolean ok = pending.isEmpty();
+        if (ok && updateLast) ok = http("PUT", base + "/last.json", point.toString());
 
         String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
         saveStatus((ok ? "Último envío: " + time : "Sin internet, guardando y reintentando (" + time + ")")
                 + "\nDispositivo: " + deviceName
                 + "\nEnviados: " + sentCount + " · Pendientes: " + pending.size()
-                + "\nPrecisión: ±" + newest.optInt("acc") + " m · Batería: " + newest.optInt("bat", -1) + "%");
+                + "\nPrecisión: ±" + point.optInt("acc") + " m · Batería: " + point.optInt("bat", -1) + "%");
         final int pend = pending.size();
         handler.post(() -> updateNotification(ok
-                ? "Enviado " + time + " · ±" + newest.optInt("acc") + " m"
+                ? "Enviado " + time + " · ±" + point.optInt("acc") + " m"
                 : "Sin internet · " + pend + " ubicaciones guardadas"));
     }
 
@@ -318,19 +329,14 @@ public class TrackingService extends Service implements LocationListener {
     public void onDestroy() {
         started = false;
         handler.removeCallbacks(tick);
-        if (lm != null) {
-            try { lm.removeUpdates(this); } catch (Exception ignored) { }
+        if (fused != null && callback != null) {
+            try { fused.removeLocationUpdates(callback); } catch (Exception ignored) { }
         }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         net.shutdown(); // los pendientes quedan guardados en disco
         saveStatus("Detenido");
         super.onDestroy();
     }
-
-    // Requeridos en Android 8-10 (en versiones nuevas tienen implementación por defecto)
-    @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
-    @Override public void onProviderEnabled(String provider) { }
-    @Override public void onProviderDisabled(String provider) { }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 }

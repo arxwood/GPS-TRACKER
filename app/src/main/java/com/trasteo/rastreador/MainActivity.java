@@ -76,10 +76,10 @@ public class MainActivity extends Activity {
         nameInput.setText(p.getString("name", Build.MODEL));
         root.addView(nameInput);
 
-        root.addView(label("Enviar ubicación cada (segundos)"));
+        root.addView(label("Enviar ubicación cada (segundos, recomendado 10 a 15)"));
         intervalInput = new EditText(this);
         intervalInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        intervalInput.setText(String.valueOf(p.getInt("interval", 30)));
+        intervalInput.setText(String.valueOf(p.getInt("interval", 10)));
         root.addView(intervalInput);
 
         Button start = new Button(this);
@@ -121,7 +121,7 @@ public class MainActivity extends Activity {
         if (name.isEmpty()) name = Build.MODEL;
         int interval;
         try { interval = Integer.parseInt(intervalInput.getText().toString().trim()); }
-        catch (NumberFormatException e) { interval = 30; }
+        catch (NumberFormatException e) { interval = 10; }
         if (interval < 5) interval = 5;
 
         if (!db.startsWith("https://")) { toast("La URL debe empezar con https://"); return; }
