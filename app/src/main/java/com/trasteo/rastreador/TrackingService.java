@@ -17,7 +17,6 @@ import android.os.Looper;
 import android.os.PowerManager;
 
 import com.google.android.gms.location.FusedLocationProviderClient;
-import com.google.android.gms.location.LocationCallback;
 import com.google.android.gms.location.LocationRequest;
 import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
@@ -55,7 +54,9 @@ public class TrackingService extends Service {
     private static final int NOTIF_ID = 1;
     private static final int MAX_PENDING = 20000;
     private static final int BATCH = 200;
-    private static final String PUSH_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    // Acción de las ubicaciones que entrega el proveedor (PendingIntent): despierta el servicio aunque la app esté en segundo plano
+    private static final String ACTION_LOCATION = "com.trasteo.rastreador.LOCATION";
+    private static final String PUSH_CHARS ="-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
 
     // Precisión mínima para mostrar la posición actual; por encima de MAX_ACC_HISTORY_M se descarta.
     private static final float MAX_ACC_LIVE_M = 50f;
@@ -69,7 +70,7 @@ public class TrackingService extends Service {
     private static final long WATCHDOG_MS = 60000;
 
     private FusedLocationProviderClient fused;
-    private LocationCallback callback;
+    private PendingIntent locationPi;
     private LocationRequest req;
     private long intervalMs = 10000;
     private String db, key, deviceId, deviceName;
@@ -99,8 +100,8 @@ public class TrackingService extends Service {
                 // El proveedor dejó de entregar ubicaciones: se vuelven a pedir
                 lastRestartMs = now;
                 try {
-                    fused.removeLocationUpdates(callback);
-                    fused.requestLocationUpdates(req, callback, Looper.getMainLooper());
+                    fused.removeLocationUpdates(locationPi);
+                    fused.requestLocationUpdates(req, locationPi);
                 } catch (Exception ignored) { }
             }
             if (now - lastFixMs > 20000) {
@@ -115,7 +116,7 @@ public class TrackingService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         SharedPreferences p = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         if (!p.getBoolean("running", false)) { stopSelf(); return START_NOT_STICKY; }
-        if (started) return START_STICKY;
+        if (started) { handleLocationIntent(intent); return START_STICKY; }
 
         db = p.getString("db", "");
         key = p.getString("key", "");
@@ -147,19 +148,14 @@ public class TrackingService extends Service {
         pendingFile = new File(getFilesDir(), "pendientes.txt");
         net.execute(this::loadPending);
 
-        callback = new LocationCallback() {
-            @Override public void onLocationResult(LocationResult result) {
-                if (result == null) return;
-                for (Location l : result.getLocations()) handleFix(l);
-            }
-        };
+        locationPi = buildLocationPi();
         req = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
                 .setMinUpdateIntervalMillis(Math.min(5000L, intervalMs))
                 .setWaitForAccurateLocation(false)
                 .build();
         fused = LocationServices.getFusedLocationProviderClient(this);
         try {
-            fused.requestLocationUpdates(req, callback, Looper.getMainLooper());
+            fused.requestLocationUpdates(req, locationPi);
         } catch (SecurityException e) {
             saveStatus("Falta permiso de ubicación. Abre la app y pulsa Iniciar.");
         }
@@ -168,7 +164,23 @@ public class TrackingService extends Service {
         handler.postDelayed(tick, RETRY_MS);
         started = true;
         saveStatus("Esperando señal GPS…");
+        handleLocationIntent(intent);
         return START_STICKY;
+    }
+
+    /** PendingIntent que recibe las ubicaciones del proveedor, aunque el proceso esté en segundo plano. */
+    private PendingIntent buildLocationPi() {
+        Intent i = new Intent(this, TrackingService.class).setAction(ACTION_LOCATION);
+        return PendingIntent.getService(this, 0, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+    }
+
+    /** Procesa las ubicaciones que llegan en un intent del proveedor. */
+    private void handleLocationIntent(Intent intent) {
+        if (intent == null || !ACTION_LOCATION.equals(intent.getAction())) return;
+        LocationResult r = LocationResult.extractResult(intent);
+        if (r == null) return;
+        for (Location l : r.getLocations()) handleFix(l);
     }
 
     /**
@@ -374,8 +386,8 @@ public class TrackingService extends Service {
     public void onDestroy() {
         started = false;
         handler.removeCallbacks(tick);
-        if (fused != null && callback != null) {
-            try { fused.removeLocationUpdates(callback); } catch (Exception ignored) { }
+        if (fused != null && locationPi != null) {
+            try { fused.removeLocationUpdates(locationPi); } catch (Exception ignored) { }
         }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         net.shutdown(); // los pendientes quedan guardados en disco
