@@ -23,4 +23,6 @@ android {
 dependencies {
     // Proveedor Fused: GPS + red con mejor precisión y menos batería que LocationManager directo
     implementation 'com.google.android.gms:play-services-location:21.3.0'
+    // Mapa para la navegación: OpenStreetMap, sin clave de Google
+    implementation 'org.osmdroid:osmdroid-android:6.1.18'
 }

@@ -147,6 +147,9 @@ public class MainActivity extends Activity {
         guide.addView(destRow, marginTop(8));
         destMsg = text("", 13, C_MUTED, false);
         guide.addView(destMsg, marginTop(6));
+        Button nav = button("🧭 Abrir navegación", C_OK);
+        nav.setOnClickListener(v -> startActivity(new Intent(this, NavActivity.class)));
+        guide.addView(nav, marginTop(10));
         root.addView(guide, marginTop(14));
 
         // Consejos
