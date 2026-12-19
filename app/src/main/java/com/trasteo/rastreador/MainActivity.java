@@ -45,6 +45,7 @@ public class MainActivity extends Activity {
     private View statusDot;
     private TextView statusTitle, statusDetail, statusWarn;
     private Button stopBtn;
+    private TextView guideText;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -124,10 +125,11 @@ public class MainActivity extends Activity {
         configCard.addView(start, marginTop(16));
         root.addView(configCard, marginTop(14));
 
-        // Guía hasta un destino (provisional, se completa más adelante)
+        // Guía hasta un destino: distancia, dirección y hora estimada (lo calcula el servicio)
         LinearLayout guide = card();
         guide.addView(text("🧭 Guía hasta un destino", 16, C_TEXT, true));
-        guide.addView(text("Próximamente: marca un destino en el mapa y la app te guiará hasta allí.", 14, C_MUTED, false));
+        guideText = text("Cargando destino…", 14, C_MUTED, false);
+        guide.addView(guideText);
         root.addView(guide, marginTop(14));
 
         // Consejos
@@ -246,6 +248,9 @@ public class MainActivity extends Activity {
         statusDetail.setText(running
                 ? p.getString("status", "Esperando señal GPS…")
                 : "Configura la URL y la clave, y pulsa Iniciar rastreo.");
+        guideText.setText(running
+                ? p.getString("guide", "Esperando la primera ubicación para calcular la guía.")
+                : "Inicia el rastreo para ver la guía. El destino se marca en la página web.");
 
         boolean bgMissing = Build.VERSION.SDK_INT >= 29
                 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED;
