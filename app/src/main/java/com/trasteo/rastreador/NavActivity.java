@@ -13,6 +13,7 @@ import android.speech.tts.TextToSpeech;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -108,7 +109,10 @@ public class NavActivity extends Activity {
         bottom.addView(info);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        voiceBtn = btn("🔊 Voz: sí", C_PRIMARY);
+        Button destBtn = btn("🎯 Destino", C_PRIMARY);
+        destBtn.setOnClickListener(v -> elegirDestino());
+        row.addView(destBtn, weight());
+        voiceBtn = btn("🔊 Voz: sí", C_GRAY);
         voiceBtn.setOnClickListener(v -> {
             voice = !voice;
             voiceBtn.setText(voice ? "🔊 Voz: sí" : "🔇 Voz: no");
@@ -192,8 +196,8 @@ public class NavActivity extends Activity {
             routePts = new ArrayList<>();
             steps = new ArrayList<>();
             line.setPoints(routePts);
-            msg.setText("No hay destino. Márcalo primero en la tarjeta «Guía hasta un destino».");
-            instr.setText("Sin destino");
+            msg.setText("No hay destino. Toca 🎯 Destino para elegir uno.");
+            instr.setText("Elige un destino");
             info.setText("");
             map.invalidate();
             return;
@@ -229,6 +233,128 @@ public class NavActivity extends Activity {
             msg.setText("No se pudo leer el destino guardado.");
         }
     }
+
+    /** Elegir, cambiar o quitar el destino. Se guarda en la misma base de datos que la página web. */
+    private void elegirDestino() {
+        EditText in = new EditText(this);
+        in.setHint("Ciudad, dirección o coordenadas (4.60, -74.08)");
+        in.setSingleLine(true);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Elegir destino")
+                .setView(in)
+                .setPositiveButton("Guardar", (d, w) -> guardarDestino(in.getText().toString().trim()))
+                .setNeutralButton("Quitar", (d, w) -> quitarDestino())
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private String destinoUrl() {
+        SharedPreferences p = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        String db = p.getString("db", "");
+        String key = p.getString("key", "");
+        if (db.isEmpty() || key.isEmpty()) {
+            toast("Primero configura la URL y la clave en la app principal");
+            return null;
+        }
+        return db + "/track/" + enc(key) + "/destination.json";
+    }
+
+    private void guardarDestino(String q) {
+        if (q.isEmpty()) { toast("Escribe una dirección o coordenadas"); return; }
+        final String url = destinoUrl();
+        if (url == null) return;
+        msg.setText("Buscando…");
+        new Thread(() -> {
+            try {
+                double[] c = parseCoords(q);
+                String label = q;
+                if (c == null) {
+                    String body = httpGet("https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=es&q="
+                            + enc(q));
+                    if (body == null) { ui.post(() -> msg.setText("No hay conexión para buscar la dirección.")); return; }
+                    JSONArray arr = new JSONArray(body);
+                    if (arr.length() == 0) {
+                        ui.post(() -> msg.setText("No encontré esa dirección. Prueba con más detalle o escribe coordenadas."));
+                        return;
+                    }
+                    JSONObject r = arr.getJSONObject(0);
+                    c = new double[]{r.getDouble("lat"), r.getDouble("lon")};
+                    label = r.optString("display_name", q);
+                }
+                final String lbl = shortLabel(label);
+                final String js = new JSONObject().put("lat", c[0]).put("lng", c[1]).put("label", lbl).toString();
+                final int code = httpRequest("PUT", url, js);
+                ui.post(() -> {
+                    if (code / 100 == 2) { applyDestJson(js); msg.setText("Destino guardado: " + lbl); }
+                    else msg.setText("No se pudo guardar. Revisa la conexión.");
+                });
+            } catch (Exception e) {
+                ui.post(() -> msg.setText("No se pudo guardar el destino."));
+            }
+        }).start();
+    }
+
+    private void quitarDestino() {
+        final String url = destinoUrl();
+        if (url == null) return;
+        msg.setText("Quitando destino…");
+        new Thread(() -> {
+            final int code = httpRequest("DELETE", url, null);
+            ui.post(() -> {
+                if (code / 100 == 2) {
+                    getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit().remove("dest").apply();
+                    applyDestJson("");
+                } else {
+                    msg.setText("No se pudo quitar. Revisa la conexión.");
+                }
+            });
+        }).start();
+    }
+
+    /** Devuelve el código HTTP, o -1 si no hubo conexión. Solo desde un hilo de fondo. */
+    private int httpRequest(String method, String url, String body) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setRequestMethod(method);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            if (body != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                try (java.io.OutputStream os = c.getOutputStream()) { os.write(body.getBytes("UTF-8")); }
+            }
+            return c.getResponseCode();
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Si el texto son coordenadas ("4.60, -74.08"), las devuelve; si no, null. */
+    private static double[] parseCoords(String q) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\s*(-?\\d{1,2}(?:\\.\\d+)?)\\s*[, ]\\s*(-?\\d{1,3}(?:\\.\\d+)?)\\s*$").matcher(q);
+        if (!m.matches()) return null;
+        double lat = Double.parseDouble(m.group(1));
+        double lng = Double.parseDouble(m.group(2));
+        if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+        return new double[]{lat, lng};
+    }
+
+    /** Nombre corto: "Calle 10, Medellín" en vez de la dirección completa. */
+    private static String shortLabel(String s) {
+        String[] parts = s.split(",");
+        if (parts.length <= 2) return s.trim();
+        return parts[0].trim() + ", " + parts[1].trim();
+    }
+
+    private static String enc(String s) {
+        try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
+    private void toast(String s) { android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show(); }
 
     // ---------- Posición ----------
 

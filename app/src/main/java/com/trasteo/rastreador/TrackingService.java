@@ -25,7 +25,6 @@ import com.google.android.gms.location.Priority;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
@@ -69,8 +68,6 @@ public class TrackingService extends Service {
     private static final long STALE_LIVE_MS = 60000;
     // Si no llega ninguna ubicación en este tiempo, se vuelven a pedir las actualizaciones
     private static final long WATCHDOG_MS = 60000;
-    // Cada cuánto se consulta el destino guardado desde la página web
-    private static final long DEST_MS = 30000;
 
     private FusedLocationProviderClient fused;
     private PendingIntent locationPi;
@@ -83,8 +80,6 @@ public class TrackingService extends Service {
     private long lastFixMs = 0;     // última ubicación recibida de cualquier precisión (hilo principal)
     private long lastLiveMs = 0;    // última vez que se actualizó la posición actual (hilo principal)
     private long lastRestartMs = 0; // última vez que el vigilante reinició las actualizaciones
-    private Location lastLoc;       // última ubicación razonablemente precisa (hilo principal)
-    private long lastDestMs = 0;    // última consulta del destino
 
     private final SecureRandom rnd = new SecureRandom();
     private final ExecutorService net = Executors.newSingleThreadExecutor();
@@ -113,11 +108,6 @@ public class TrackingService extends Service {
                 showWaiting("Sin ubicación nueva desde hace " + (now - lastFixMs) / 1000 + " s. "
                         + "Revisa que el GPS esté activo.");
             }
-            if (now - lastDestMs > DEST_MS) {
-                lastDestMs = now;
-                net.execute(TrackingService.this::fetchDestination);
-            }
-            if (lastLoc != null) updateGuide(lastLoc);
             handler.postDelayed(this, RETRY_MS);
         }
     };
@@ -201,7 +191,6 @@ public class TrackingService extends Service {
         long now = System.currentTimeMillis();
         lastFixMs = now;
         float acc = l.hasAccuracy() ? l.getAccuracy() : Float.MAX_VALUE;
-        if (acc <= MAX_ACC_FALLBACK_M) lastLoc = l;
         if (acc <= MAX_ACC_LIVE_M) {
             send(l, true);
         } else if (acc <= MAX_ACC_FALLBACK_M && now - lastLiveMs > STALE_LIVE_MS) {
@@ -211,86 +200,6 @@ public class TrackingService extends Service {
         } else {
             showWaiting("Señal GPS débil (±" + Math.round(acc) + " m). Esperando una posición más precisa.");
         }
-    }
-
-    // ---------- Guía hasta el destino ----------
-
-    /** Descarga el destino que se marcó en la página web (o lo borra si ya no hay). Hilo "net". */
-    private void fetchDestination() {
-        try {
-            String body = httpGet(db + "/track/" + URLEncoder.encode(key, "UTF-8") + "/destination.json");
-            if (body == null) return;   // sin conexión: se conserva el último destino
-            SharedPreferences p = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
-            String t = body.trim();
-            if (t.isEmpty() || t.equals("null")) p.edit().remove("dest").apply();
-            else p.edit().putString("dest", t).apply();
-        } catch (Exception ignored) { }
-    }
-
-    private String httpGet(String url) {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(20000);
-            if (c.getResponseCode() != 200) return null;
-            try (InputStream is = c.getInputStream()) {
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[1024];
-                int n;
-                while ((n = is.read(buf)) != -1) bo.write(buf, 0, n);
-                return bo.toString("UTF-8");
-            }
-        } catch (Exception e) {
-            return null;
-        } finally {
-            if (c != null) c.disconnect();
-        }
-    }
-
-    /** Calcula distancia, dirección y hora estimada hasta el destino, y lo guarda para la pantalla. */
-    private void updateGuide(Location l) {
-        SharedPreferences p = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
-        String d = p.getString("dest", "");
-        String texto;
-        if (d.isEmpty()) {
-            texto = "No hay destino. Márcalo en la página web para ver cuánto falta.";
-        } else {
-            try {
-                JSONObject j = new JSONObject(d);
-                Location dl = new Location("destino");
-                dl.setLatitude(j.getDouble("lat"));
-                dl.setLongitude(j.getDouble("lng"));
-                float dist = l.distanceTo(dl);
-                StringBuilder sb = new StringBuilder("Destino: " + j.optString("label", "sin nombre") + "\n");
-                if (dist < 30) {
-                    sb.append("¡Llegaste!");
-                } else {
-                    sb.append("Faltan ").append(dist < 1000
-                            ? Math.round(dist) + " m"
-                            : String.format(Locale.US, "%.1f km", dist / 1000f)).append("\n");
-                    sb.append("Dirección: ").append(compass(l.bearingTo(dl))).append("\n");
-                    if (l.hasSpeed() && l.getSpeed() > 1f) {
-                        long mins = Math.round(dist / l.getSpeed() / 60f);
-                        String hora = new SimpleDateFormat("HH:mm", Locale.getDefault())
-                                .format(new Date(System.currentTimeMillis() + mins * 60000L));
-                        sb.append("Llegada aprox.: ").append(hora).append(" (").append(mins).append(" min)");
-                    } else {
-                        sb.append("Llegada: no se estima porque estás quieto.");
-                    }
-                }
-                texto = sb.toString();
-            } catch (Exception e) {
-                texto = "No se pudo leer el destino guardado.";
-            }
-        }
-        p.edit().putString("guide", texto).apply();
-    }
-
-    private static String compass(float grados) {
-        String[] n = {"Norte", "Noreste", "Este", "Sureste", "Sur", "Suroeste", "Oeste", "Noroeste"};
-        float a = ((grados % 360) + 360) % 360;
-        return n[(int) (Math.round(a / 45.0) % 8)];
     }
 
     /** Muestra en la app el motivo de la espera, sin tocar lo que ya se envió. */
