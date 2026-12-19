@@ -57,6 +57,8 @@ public class TrackingService extends Service implements LocationListener {
     private Location last;
     private long lastGpsFix = 0;
     private long lastSent = 0;
+    private long lastFixAt = 0;      // cuándo llegó la última ubicación nueva
+    private long lastSentFixAt = 0;  // la ubicación nueva que ya se envió
     private long intervalMs = 30000;
     private String db, key, deviceId, deviceName;
     private boolean started = false;
@@ -71,10 +73,12 @@ public class TrackingService extends Service implements LocationListener {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
 
-    // Envía periódicamente aunque el celular no se mueva, y reintenta lo pendiente
+    // Reintenta lo pendiente y envía una ubicación nueva que quedó sin enviar.
+    // NO reenvía una ubicación vieja: si el GPS no da datos, la web debe mostrar "sin señal".
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (last != null && System.currentTimeMillis() - lastSent >= intervalMs) send(last);
+            if (last != null && lastFixAt > lastSentFixAt
+                    && System.currentTimeMillis() - lastSent >= intervalMs) send(last);
             handler.postDelayed(this, 5000);
         }
     };
@@ -141,18 +145,21 @@ public class TrackingService extends Service implements LocationListener {
             return; // hay GPS reciente: se ignora la ubicación aproximada por red
         }
         last = l;
+        lastFixAt = now;
         if (now - lastSent >= intervalMs) send(l);
     }
 
     private void send(Location l) {
         lastSent = System.currentTimeMillis();
+        lastSentFixAt = lastFixAt;
         final JSONObject point = new JSONObject();
         try {
             point.put("lat", l.getLatitude());
             point.put("lng", l.getLongitude());
             point.put("acc", Math.round(l.getAccuracy()));
             if (l.hasSpeed()) point.put("spd", l.getSpeed());
-            point.put("t", lastSent);
+            // Hora de la medición (no la del envío), así una ubicación guardada sin señal conserva su hora real
+            point.put("t", l.getTime() > 0 ? l.getTime() : lastSent);
             point.put("src", l.getProvider());
             point.put("int", intervalMs / 1000);
             point.put("name", deviceName);
