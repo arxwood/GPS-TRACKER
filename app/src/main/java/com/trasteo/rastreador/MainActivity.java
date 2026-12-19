@@ -45,7 +45,8 @@ public class MainActivity extends Activity {
     private View statusDot;
     private TextView statusTitle, statusDetail, statusWarn;
     private Button stopBtn;
-    private TextView guideText;
+    private TextView guideText, destMsg;
+    private EditText destInput;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -130,6 +131,22 @@ public class MainActivity extends Activity {
         guide.addView(text("🧭 Guía hasta un destino", 16, C_TEXT, true));
         guideText = text("Cargando destino…", 14, C_MUTED, false);
         guide.addView(guideText);
+
+        // Marcar o quitar el destino desde la app (se guarda igual que en la página web)
+        destInput = field(InputType.TYPE_CLASS_TEXT);
+        destInput.setHint("Ciudad, dirección o coordenadas (4.60, -74.08)");
+        guide.addView(destInput, marginTop(12));
+        LinearLayout destRow = new LinearLayout(this);
+        destRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button saveDest = button("Guardar destino", C_PRIMARY);
+        saveDest.setOnClickListener(v -> setDestination(false));
+        Button clearDest = button("Quitar", C_BAD);
+        clearDest.setOnClickListener(v -> setDestination(true));
+        destRow.addView(saveDest, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        destRow.addView(clearDest, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        guide.addView(destRow, marginTop(8));
+        destMsg = text("", 13, C_MUTED, false);
+        guide.addView(destMsg, marginTop(6));
         root.addView(guide, marginTop(14));
 
         // Consejos
@@ -338,6 +355,128 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (byte x : b) sb.append(String.format("%02x", x));
         return sb.toString();
+    }
+
+    // ---------- Destino desde la app ----------
+
+    /** Guarda o quita el destino en la base de datos (la misma que lee la página web). */
+    private void setDestination(boolean remove) {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String db = p.getString("db", "");
+        String key = p.getString("key", "");
+        if (db.isEmpty() || key.isEmpty()) { toast("Primero configura la URL y la clave"); return; }
+        final String url = db + "/track/" + enc(key) + "/destination.json";
+
+        if (remove) {
+            destMsg.setText("Quitando destino…");
+            new Thread(() -> {
+                int code = httpRequest("DELETE", url, null);
+                ui.post(() -> destMsg.setText(code / 100 == 2
+                        ? "Destino quitado. También desaparece en la página."
+                        : "No se pudo quitar. Revisa la conexión."));
+            }).start();
+            return;
+        }
+
+        final String q = destInput.getText().toString().trim();
+        if (q.isEmpty()) { toast("Escribe una dirección o coordenadas"); return; }
+        destMsg.setText("Buscando…");
+        new Thread(() -> {
+            String msg;
+            try {
+                double[] c = parseCoords(q);
+                String label = q;
+                if (c == null) {
+                    String body = httpGet("https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=es&q="
+                            + enc(q));
+                    if (body == null) { ui.post(() -> destMsg.setText("No hay conexión para buscar la dirección.")); return; }
+                    org.json.JSONArray arr = new org.json.JSONArray(body);
+                    if (arr.length() == 0) {
+                        ui.post(() -> destMsg.setText("No encontré esa dirección. Prueba con más detalle o escribe coordenadas."));
+                        return;
+                    }
+                    org.json.JSONObject r = arr.getJSONObject(0);
+                    c = new double[]{r.getDouble("lat"), r.getDouble("lon")};
+                    label = r.optString("display_name", q);
+                }
+                org.json.JSONObject d = new org.json.JSONObject()
+                        .put("lat", c[0]).put("lng", c[1]).put("label", shortLabel(label));
+                int code = httpRequest("PUT", url, d.toString());
+                msg = code / 100 == 2
+                        ? "Destino guardado: " + shortLabel(label) + ". Se verá en la página y en la guía."
+                        : "No se pudo guardar. Revisa la conexión.";
+            } catch (Exception e) {
+                msg = "No se pudo guardar el destino.";
+            }
+            final String m = msg;
+            ui.post(() -> destMsg.setText(m));
+        }).start();
+    }
+
+    private static String enc(String s) {
+        try { return java.net.URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
+    /** Devuelve el código HTTP, o -1 si no hubo conexión. Solo se llama desde un hilo de fondo. */
+    private int httpRequest(String method, String url, String body) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setRequestMethod(method);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            if (body != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                try (java.io.OutputStream os = c.getOutputStream()) { os.write(body.getBytes("UTF-8")); }
+            }
+            return c.getResponseCode();
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Devuelve el texto de la respuesta, o null si falla. Solo desde un hilo de fondo. */
+    private String httpGet(String url) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            c.setRequestProperty("User-Agent", "RastreadorGPS/2.0");
+            if (c.getResponseCode() != 200) return null;
+            try (java.io.InputStream is = c.getInputStream()) {
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[1024];
+                int n;
+                while ((n = is.read(buf)) != -1) bo.write(buf, 0, n);
+                return bo.toString("UTF-8");
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Si el texto son coordenadas ("4.60, -74.08"), las devuelve; si no, null. */
+    private static double[] parseCoords(String q) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\s*(-?\\d{1,2}(?:\\.\\d+)?)\\s*[, ]\\s*(-?\\d{1,3}(?:\\.\\d+)?)\\s*$").matcher(q);
+        if (!m.matches()) return null;
+        double lat = Double.parseDouble(m.group(1));
+        double lng = Double.parseDouble(m.group(2));
+        if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+        return new double[]{lat, lng};
+    }
+
+    /** Nombre corto para mostrar: "Calle 10, Medellín" en vez de la dirección completa. */
+    private static String shortLabel(String s) {
+        String[] parts = s.split(",");
+        if (parts.length <= 2) return s.trim();
+        return parts[0].trim() + ", " + parts[1].trim();
     }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
