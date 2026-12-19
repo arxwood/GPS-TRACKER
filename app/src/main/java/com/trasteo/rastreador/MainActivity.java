@@ -72,7 +72,7 @@ public class MainActivity extends Activity {
 
         root.addView(label("Nombre de este dispositivo (distinto en cada celular)"));
         nameInput = new EditText(this);
-        nameInput.setHint("Ej: Camión 1");
+        nameInput.setHint("Ej: Celular Ana");
         nameInput.setText(p.getString("name", Build.MODEL));
         root.addView(nameInput);
 

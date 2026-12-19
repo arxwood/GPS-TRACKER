@@ -1,48 +1,59 @@
-# Rastreador Trasteo (Android) — versión 2
+# Rastreador GPS
 
-App que envía la ubicación GPS del celular a Firebase **en segundo plano**:
-funciona con la pantalla apagada y la app cerrada.
+Rastreo personal de dispositivos **Android**. La app envía la ubicación en segundo plano
+(pantalla apagada, app cerrada) y la web muestra los dispositivos en un mapa, en tiempo casi real.
 
-Novedades de la versión 2:
-- Sin señal, las ubicaciones se guardan en un archivo del celular y se envían
-  al volver internet, **aunque el celular se apague o se reinicie**.
-- Si el celular se reinicia, **el rastreo arranca solo** (requiere el permiso
-  de ubicación "Permitir todo el tiempo").
-- Cada celular tiene un **nombre**: puedes rastrear varios a la vez
-  (ej. "Camión 1" y "Camión 2") con la misma URL y clave.
+## Estructura
 
-Usa la misma base de datos y clave que la app web (`index.html`), que sirve como mapa.
+| Carpeta / archivo | Qué es |
+|---|---|
+| `app/`, `build.gradle`, `settings.gradle` | App Android (Java). Se compila con GitHub Actions. |
+| `docs/index.html` | Web del mapa. Se publica con GitHub Pages. |
+| `.github/workflows/build.yml` | Compila el APK en cada push. |
 
-## 1. Obtener el APK (sin instalar nada en tu computador)
+## 1. Obtener el APK
 
-1. Crea una cuenta en github.com y un repositorio nuevo (puede ser privado).
-2. Sube todo el contenido de esta carpeta (incluida la carpeta oculta `.github`).
-   En GitHub: *Add file → Upload files* y arrastra los archivos y carpetas.
-3. Ve a la pestaña **Actions**. Se ejecuta "Compilar APK" solo (tarda 3-5 min).
-4. Cuando tenga ✅, entra a la ejecución y descarga **rastreador-trasteo-apk**
-   (es un .zip que contiene `app-debug.apk`).
-
-Alternativa: abrir la carpeta en Android Studio y usar *Build → Build APK(s)*.
+1. Ve a la pestaña **Actions** del repositorio.
+2. Abre la última ejecución de **Compilar APK** (con ✅).
+3. Descarga **rastreador-gps-apk** (un .zip con `app-debug.apk`).
 
 ## 2. Instalar en el celular
 
 1. Pasa `app-debug.apk` al celular y ábrelo.
-2. Permite "instalar apps de origen desconocido" cuando te lo pida.
-3. Si Play Protect avisa, elige "Instalar de todas formas" (es tu propia app).
+2. Permite "instalar apps de origen desconocido" si lo pide.
 
-## 3. Usar
+## 3. Configurar y rastrear
 
-1. Escribe la URL de Firebase y la clave secreta (las mismas de la app web).
-2. Pulsa **Iniciar rastreo** y acepta: ubicación precisa, notificaciones y
-   "no optimizar batería".
-3. Aparece una notificación fija "Rastreando trasteo": eso indica que funciona.
-4. Mira el recorrido desde otro dispositivo con la app web en modo **Mapa**.
+1. Abre la app y escribe la **URL de Firebase** y la **clave secreta**
+   (la misma en todos tus dispositivos; pulsa *Generar clave nueva* la primera vez).
+2. Escribe un **nombre** para el dispositivo (distinto en cada celular).
+3. Pulsa **Iniciar rastreo** y acepta: ubicación precisa, "permitir todo el tiempo",
+   notificaciones y "no optimizar batería".
+4. Verás una notificación fija "Rastreando": eso indica que funciona.
 
-## Consejos para el trasteo
+El intervalo recomendado es de **10 a 15 segundos**.
 
-- En Ajustes → Apps → Rastreador Trasteo → Batería, elige **Sin restricciones**.
-  En Xiaomi, Huawei, Oppo o Samsung activa también "Inicio automático" o quita la app
-  de "apps en suspensión".
-- Celular cargado + power bank conectada.
-- Ubícalo cerca de la puerta o el techo de la carga; el metal debilita el GPS.
-- Prueba 15 minutos antes del viaje con la pantalla apagada.
+## 4. Ver el mapa en la web
+
+1. Abre la web publicada (ver abajo).
+2. Pestaña **Mapa** → **Configuración**: escribe la misma URL y clave.
+3. Cada dispositivo aparece como un marcador de color con su nombre.
+
+### Publicar la web (GitHub Pages)
+
+1. En el repositorio, ve a **Settings → Pages**.
+2. En *Source* elige **Deploy from a branch**, rama `main`, carpeta **/docs**.
+3. Guarda. La web queda en `https://<tu-usuario>.github.io/<repo>/`.
+
+## Consejos
+
+- En Ajustes → Apps → Rastreador GPS → Batería, elige **Sin restricciones**.
+  En Xiaomi, Huawei, Oppo o Samsung activa también "Inicio automático".
+- Celular cargado, idealmente con cargador conectado.
+- Ponlo donde tenga vista al cielo; el metal debilita el GPS.
+
+## Seguridad
+
+La clave secreta es la única protección: quien la tenga puede ver y borrar los datos.
+Las reglas de Firebase deben permitir leer y escribir solo en `track/<clave>`.
+No compartas la clave ni la subas al repositorio.

@@ -11,5 +11,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "RastreadorTrasteo"
+rootProject.name = "RastreadorGPS"
 include ':app'

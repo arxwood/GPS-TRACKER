@@ -15,7 +15,7 @@
     <application
         android:allowBackup="false"
         android:icon="@android:drawable/ic_menu_mylocation"
-        android:label="Rastreador Trasteo"
+        android:label="Rastreador GPS"
         android:theme="@android:style/Theme.Material.Light.DarkActionBar">
 
         <activity
